@@ -18,6 +18,7 @@ Find the row of the code you are about to change and read its file before the fi
 | `exthost/src/extension_management.rs`, `exthost/src/stores/`, `exthost/src/scan.rs`, `app/src/workbench/manage_stores.rs`: scan, install, stores, signatures, built-ins | [extensions.md](extensions.md) |
 | `app/src/terminal.rs`, `app/src/terminal`, `ghostty_vt`: the pty, the screen, shell integration | [terminal.md](terminal.md) |
 | `app/src/webview.rs`, `app/src/webview`: the native web view, its messages and resources | [webviews.md](webviews.md) |
+| Linux Wayland Markdown Preview freeze | [Review](reviews/markdown-preview-review.md) |
 | `files`, `search`, `app/src/explorer.rs`: disk access, watchers, globs, ripgrep | [files-and-search.md](files-and-search.md) |
 | `config`, `storage`, `app/src/keybindings`, `app/src/user_data_profile.rs`: settings, storage, profiles, keybinding tables | [settings-and-storage.md](settings-and-storage.md) |
 | `app/src/debug.rs`, `app/src/debug`: debug sessions, adapters, breakpoints | [debug.md](debug.md) |
