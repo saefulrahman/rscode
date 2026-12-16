@@ -2,7 +2,8 @@
 //! to glyphs of its icon fonts. GPUI's text system cannot load icon fonts (no 'm' glyph), so each glyph is read with
 //! ttf-parser and drawn as an SVG path, sized and placed as the `.codicon` glyph of `font-size` and `line-height: 1`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use exthost::scan::ScannedExtension;
@@ -41,6 +42,24 @@ struct Glyph {
     advance: f32,
 }
 
+impl Glyph {
+    fn from_face(face: &ttf_parser::Face, character: char) -> Option<Self> {
+        let (outline, units_per_em) = glyph_outline(face, character)?;
+        let advance = face.glyph_index(character).and_then(|glyph| face.glyph_hor_advance(glyph)).map_or(units_per_em, f32::from);
+        Some(Glyph { outline, units_per_em, ascender: f32::from(face.ascender()), descender: f32::from(face.descender()), advance })
+    }
+
+    fn svg(&self, size: f32) -> String {
+        let scale = size / self.units_per_em;
+        let x = (size - self.advance * scale) / 2.;
+        let baseline = (size - (self.ascender - self.descender) * scale) / 2. + self.ascender * scale;
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}"><path transform="translate({x} {baseline}) scale({scale} -{scale})" d="{}"/></svg>"#,
+            self.outline
+        )
+    }
+}
+
 pub struct ProductIconTheme {
     /// The theme's id in `contributes.productIconThemes`, its `workbench.productIconTheme` value.
     pub settings_id: String,
@@ -70,12 +89,7 @@ impl ProductIconTheme {
             // The first source the font loads from, as the browser's @font-face falls back through `src`.
             let data = font["src"].as_array().into_iter().flatten().find_map(|source| {
                 let data = std::fs::read(folder.join(source["path"].as_str()?)).ok()?;
-                match source["format"].as_str()? {
-                    "woff" => wuff::decompress_woff1(&data).ok(),
-                    "woff2" => wuff::decompress_woff2(&data).ok(),
-                    "truetype" | "opentype" => Some(data),
-                    _ => None,
-                }
+                decompress_font(source["format"].as_str()?, data)
             });
             if let Some(data) = data {
                 faces.insert(id, data);
@@ -87,9 +101,8 @@ impl ProductIconTheme {
             let Some(character) = definition["fontCharacter"].as_str().and_then(font_character) else { continue };
             let font_id = definition["fontId"].as_str().unwrap_or(primary_font_id);
             let Some(face) = faces.get(font_id) else { continue };
-            let Some((outline, units_per_em)) = glyph_outline(face, character) else { continue };
-            let advance = face.glyph_index(character).and_then(|glyph| face.glyph_hor_advance(glyph)).map_or(units_per_em, f32::from);
-            glyphs.insert(icon_id.clone(), Glyph { outline, units_per_em, ascender: f32::from(face.ascender()), descender: f32::from(face.descender()), advance });
+            let Some(glyph) = Glyph::from_face(face, character) else { continue };
+            glyphs.insert(icon_id.clone(), glyph);
         }
         Ok(ProductIconTheme { settings_id: settings_id.to_string(), glyphs })
     }
@@ -99,14 +112,125 @@ impl ProductIconTheme {
     /// advance, the baseline where the half-leading puts it. `None` when the theme defines none.
     pub fn svg(&self, ids: &[&str], size: f32) -> Option<String> {
         let glyph = ids.iter().find_map(|id| self.glyphs.get(*id))?;
-        let scale = size / glyph.units_per_em;
-        let x = (size - glyph.advance * scale) / 2.;
-        let baseline = (size - (glyph.ascender - glyph.descender) * scale) / 2. + glyph.ascender * scale;
-        Some(format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}"><path transform="translate({x} {baseline}) scale({scale} -{scale})" d="{}"/></svg>"#,
-            glyph.outline
-        ))
+        Some(glyph.svg(size))
     }
+}
+
+/// `iconExtensionPoint.ts`: icons contributed via `contributes.icons`, each either a font glyph (`fontPath` +
+/// `fontCharacter`) or an alias to another icon id (a string `default`).
+#[derive(Default)]
+pub struct ExtensionIcons {
+    glyphs: HashMap<String, Glyph>,
+    defaults: HashMap<String, String>,
+}
+
+impl ExtensionIcons {
+    /// Registers every valid `contributes.icons` entry across `extensions`, matching `iconExtensionPoint.ts`.
+    /// Each unique font file is read, decompressed and parsed once even when an extension contributes many glyphs.
+    pub fn load(extensions: &[ScannedExtension]) -> Self {
+        let mut defaults = HashMap::new();
+        let mut registered = HashSet::new();
+        let mut font_requests: HashMap<PathBuf, Vec<(String, char)>> = HashMap::new();
+        for extension in extensions {
+            let Some(icons) = extension.description["contributes"].get("icons").and_then(Value::as_object) else { continue };
+            let root = std::cell::OnceCell::new();
+            for (id, contribution) in icons {
+                if !is_icon_id(id) || contribution["description"].as_str().is_none_or(str::is_empty) {
+                    continue;
+                }
+                let default = &contribution["default"];
+                if let Some(target) = default.as_str() {
+                    if !target.is_empty() && registered.insert(id) {
+                        defaults.insert(id.clone(), target.to_owned());
+                    }
+                    continue;
+                }
+                let (Some(font_path), Some(character)) = (default["fontPath"].as_str(), default["fontCharacter"].as_str().and_then(font_character)) else {
+                    continue;
+                };
+                if Path::new(font_path).is_absolute() || font_path.contains('\\') {
+                    continue;
+                }
+                let location = crate::extension_point_messages::join_path(&extension.location, font_path);
+                if !location.starts_with(&extension.location) {
+                    continue;
+                }
+                let Ok(root) = root.get_or_init(|| extension.location.canonicalize()) else { continue };
+                if !font_requests.contains_key(&location) && !location.canonicalize().is_ok_and(|path| path.starts_with(root)) {
+                    continue;
+                }
+                // iconRegistry.ts registerIcon keeps the first registration.
+                if registered.insert(id) {
+                    font_requests.entry(location).or_default().push((id.clone(), character));
+                }
+            }
+        }
+        let mut glyphs = HashMap::new();
+        for (path, requests) in font_requests {
+            let Some(format) = path.extension().and_then(|ext| ext.to_str()).and_then(font_format_for_extension) else { continue };
+            let Ok(raw) = std::fs::read(&path) else { continue };
+            let Some(data) = decompress_font(format, raw) else { continue };
+            let Ok(face) = ttf_parser::Face::parse(&data, 0) else { continue };
+            for (id, character) in requests {
+                if let Some(glyph) = Glyph::from_face(&face, character) {
+                    glyphs.insert(id, glyph);
+                }
+            }
+        }
+        ExtensionIcons { glyphs, defaults }
+    }
+
+    /// `iconRegistry.ts` `_resolveIconDefinition` extended with contributed string defaults: starts with
+    /// `codicons::icon_ids(name)` and follows any contributed icon alias chains, guarding against cycles.
+    pub fn resolve_ids<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        let mut ids = crate::codicons::icon_ids(name);
+        if self.defaults.is_empty() {
+            return ids;
+        }
+        loop {
+            let current = *ids.last().expect("icon_ids starts with the id");
+            let Some(next) = self.defaults.get(current).map(String::as_str) else { break };
+            let next = next.split_once('~').map_or(next, |(id, _)| id);
+            if ids.contains(&next) {
+                break;
+            }
+            for id in crate::codicons::icon_ids(next) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// The SVG of the first of `ids` defined by an extension's `contributes.icons` font glyph.
+    pub fn svg(&self, ids: &[&str], size: f32) -> Option<String> {
+        let glyph = ids.iter().find_map(|id| self.glyphs.get(*id))?;
+        Some(glyph.svg(size))
+    }
+}
+
+fn decompress_font(format: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+    match format {
+        "woff" => wuff::decompress_woff1(&data).ok(),
+        "woff2" => wuff::decompress_woff2(&data).ok(),
+        "truetype" | "opentype" => Some(data),
+        _ => None,
+    }
+}
+
+fn font_format_for_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "woff" => Some("woff"),
+        "woff2" => Some("woff2"),
+        "ttf" => Some("truetype"),
+        _ => None,
+    }
+}
+
+/// iconExtensionPoint.ts `^[A-Za-z0-9]+(-[A-Za-z0-9]+)+$`.
+fn is_icon_id(id: &str) -> bool {
+    id.contains('-') && id.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// `restoreProductIconTheme`: the theme `workbench.productIconTheme` names, `None` for Default or a theme that is not
@@ -148,5 +272,106 @@ mod tests {
         assert_eq!(theme.svg(&crate::codicons::icon_ids("open-editors-view-icon"), 16.), None);
         assert_eq!(theme.svg(&crate::codicons::icon_ids("search-view-icon"), 16.), None);
         assert_eq!(theme.svg(&crate::codicons::icon_ids("run-view-icon"), 16.), theme.svg(&["debug-alt"], 16.));
+    }
+
+    #[test]
+    fn extension_contributed_icons_draw_font_glyphs_and_resolve_aliases() {
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/product-icons");
+        let extension = ScannedExtension {
+            id: "test.ext-icons".into(),
+            location: fixture_dir.clone(),
+            description: std::sync::Arc::new(serde_json::json!({
+                "name": "ext-icons",
+                "publisher": "test",
+                "version": "1.0.0",
+                "contributes": {
+                    "icons": {
+                        "ext-primary": {
+                            "description": "Primary glyph",
+                            "default": { "fontPath": "./codicon.woff2", "fontCharacter": "\\EB05" }
+                        },
+                        "ext-secondary": {
+                            "description": "Secondary glyph",
+                            "default": { "fontPath": "./codicon.woff2", "fontCharacter": "\\EB59" }
+                        },
+                        "ext-alias-glyph": {
+                            "description": "Alias to contributed glyph",
+                            "default": "ext-primary"
+                        },
+                        "ext-alias-codicon": {
+                            "description": "Alias to built-in icon",
+                            "default": "explorer-view-icon"
+                        },
+                        "ext-cycle-a": {
+                            "description": "Cycle A",
+                            "default": "ext-cycle-b"
+                        },
+                        "ext-cycle-b": {
+                            "description": "Cycle B",
+                            "default": "ext-cycle-a"
+                        },
+                        "singleword": {
+                            "description": "Invalid id without dash",
+                            "default": { "fontPath": "./codicon.woff2", "fontCharacter": "\\EB05" }
+                        },
+                        "ext-no-desc": {
+                            "description": "",
+                            "default": { "fontPath": "./codicon.woff2", "fontCharacter": "\\EB05" }
+                        }
+                    }
+                }
+            })),
+        };
+        let escaping = ScannedExtension {
+            id: "test.ext-escape".into(),
+            location: fixture_dir.join("sub"),
+            description: std::sync::Arc::new(serde_json::json!({
+                "name": "ext-escape",
+                "publisher": "test",
+                "version": "1.0.0",
+                "contributes": {
+                    "icons": {
+                        "ext-escape": {
+                            "description": "Path traversal rejected",
+                            "default": { "fontPath": "../codicon.woff2", "fontCharacter": "\\EB05" }
+                        }
+                    }
+                }
+            })),
+        };
+        let duplicate = ScannedExtension {
+            id: "test.duplicate".into(),
+            location: fixture_dir,
+            description: std::sync::Arc::new(serde_json::json!({
+                "contributes": {"icons": {"ext-primary": {"description": "Duplicate", "default": "ext-secondary"}}}
+            })),
+        };
+        let icons = ExtensionIcons::load(&[extension, escaping, duplicate]);
+
+        let primary_ids = icons.resolve_ids("ext-primary");
+        assert_eq!(primary_ids, ["ext-primary"]);
+        let primary_svg = icons.svg(&primary_ids, 24.).unwrap();
+        assert!(primary_svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24""#));
+        assert!(primary_svg.contains(r#"d="M"#));
+
+        let secondary_svg = icons.svg(&icons.resolve_ids("ext-secondary"), 24.).unwrap();
+        assert_ne!(primary_svg, secondary_svg);
+
+        // String default pointing to another contributed icon resolves to its glyph.
+        let alias_glyph_ids = icons.resolve_ids("ext-alias-glyph");
+        assert_eq!(alias_glyph_ids, ["ext-alias-glyph", "ext-primary"]);
+        assert_eq!(icons.svg(&alias_glyph_ids, 24.).unwrap(), primary_svg);
+
+        // String default pointing to a built-in registered icon walks built-in defaults too.
+        assert_eq!(icons.resolve_ids("ext-alias-codicon"), ["ext-alias-codicon", "explorer-view-icon", "files"]);
+
+        // Cycles terminate without panicking.
+        assert_eq!(icons.resolve_ids("ext-cycle-a"), ["ext-cycle-a", "ext-cycle-b"]);
+        assert!(icons.svg(&icons.resolve_ids("ext-cycle-a"), 24.).is_none());
+
+        // Invalid entries are skipped.
+        assert!(icons.svg(&["singleword"], 24.).is_none());
+        assert!(icons.svg(&["ext-no-desc"], 24.).is_none());
+        assert!(icons.svg(&["ext-escape"], 24.).is_none());
     }
 }

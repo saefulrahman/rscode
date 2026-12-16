@@ -678,3 +678,32 @@ fn a_raster_container_icon_is_read_off_the_main_thread_when_it_registers(cx: &mu
     });
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// iconExtensionPoint.ts and viewsExtensionPoint.ts: a theme icon in the activity bar can name
+/// a glyph from the extension's own font. Reloading extensions must discard that font.
+#[gpui::test]
+fn a_contributed_container_icon_loads_its_font_and_is_removed_on_reload(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), std::env::temp_dir().join(format!("rscode-font-icon-{}", std::process::id())), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let mut extension = scan_extension(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/product-icons"), false).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"] = serde_json::json!({
+        "icons": {"sample-logo": {"description": "Logo", "default": {"fontPath": "./codicon.woff2", "fontCharacter": "\\EB05"}}},
+        "viewsContainers": {"activitybar": [{"id": "sample", "title": "Sample", "icon": "$(sample-logo)"}]},
+        "views": {"sample": [{"id": "sample.view", "name": "Sample"}]}
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_tree_views(&[extension], cx);
+        assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none());
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        let ContainerIcon::Codicon(name) = &workbench.tree_views.containers[0].icon else { panic!("expected a theme icon") };
+        assert!(workbench.icon_glyph(&[name], 16.).unwrap().contains("<path"));
+        let super::IconSvg::Data(Some(svg)) = workbench.container_drag_icon(name) else { panic!("missing drag image") };
+        assert_eq!(&*svg, workbench.icon_glyph(&[name], 24.).unwrap().as_bytes());
+        workbench.set_tree_views(&[], cx);
+        assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none());
+    });
+}

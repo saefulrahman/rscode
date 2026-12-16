@@ -111,7 +111,7 @@ impl Workbench {
         match self.compact_activity_view(container) {
             SideBarView::Testing => IconSvg::File(self.codicon_svg("beaker")),
             SideBarView::Contributed(id) => match &self.tree_views.containers.iter().find(|contributed| contributed.id == id).expect("a contributed container").icon {
-                ContainerIcon::Codicon(name) => IconSvg::File(self.codicon_svg(name)),
+                ContainerIcon::Codicon(name) => self.container_drag_icon(name),
                 icon => icon.file_svg().expect("a file icon"),
             },
             _ => IconSvg::File(self.codicon_svg(self.container_codicon(container))),

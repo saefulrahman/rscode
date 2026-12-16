@@ -43,6 +43,8 @@ pub(super) struct ContributedView {
 
 #[derive(Default)]
 pub(super) struct TreeViews {
+    pub(super) extension_icons: crate::product_icons::ExtensionIcons,
+    icon_load: Option<Task<()>>,
     pub views: Vec<ContributedView>,
     pub containers: Vec<super::view_containers::ViewContainer>,
     trees: HashMap<String, CustomTree>,
@@ -247,6 +249,20 @@ impl Workbench {
         self.tree_views.views = contributed_views(extensions);
         self.tree_views.containers = containers;
         self.load_raster_icons(cx);
+        // Dropping the previous task prevents a late font load from restoring uninstalled icons.
+        self.tree_views.icon_load = None;
+        self.tree_views.extension_icons = Default::default();
+        let contributors: Vec<_> = extensions.iter().filter(|extension| extension.description["contributes"]["icons"].is_object()).cloned().collect();
+        if !contributors.is_empty() {
+            let load = cx.background_executor().spawn(async move { crate::product_icons::ExtensionIcons::load(&contributors) });
+            self.tree_views.icon_load = Some(cx.spawn(async move |workbench, cx| {
+                let icons = load.await;
+                let _ = workbench.update(cx, |workbench, cx| {
+                    workbench.tree_views.extension_icons = icons;
+                    cx.notify();
+                });
+            }));
+        }
         *self.movable_views_cache.borrow_mut() = None;
         self.dispose_removed_view_commands();
         self.register_view_container_commands();
