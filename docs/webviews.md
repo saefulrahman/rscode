@@ -22,10 +22,10 @@ A webview is a native web view of the OS that shows an extension's HTML inside t
 Every platform loads upstream's host page, `src/vs/workbench/contrib/webview/browser/pre/index.html`, unchanged, with the query `webviewElement.ts` gives its iframe (`app/src/webview.rs::host_page_url`). The page runs with `disableServiceWorker=true`: the native request handler answers what `service-worker.js` answers upstream. The reason for each seam is in the `//!` header of its file and in `port/notes.md`, "Milestone 17: webviews and notebooks".
 
 - macOS: WebKit refuses a scheme handler for `https`, so `app/src/webview/macos.rs::allow_https_scheme_handler` swizzles `+[WKWebView handlesURLScheme:]` to answer NO for `https`. It is process-wide and runs once.
-- Linux: WebKitGTK has no way around that refusal, hence the proxy. Its certificate is trusted by the view's own context and only for the two served sites; every other host is tunnelled untouched. GTK has no main loop of its own here: `app/src/webview/linux.rs::pump_gtk`, started in `app/src/main.rs`, iterates it from GPUI's loop.
+- Linux: WebKitGTK has no way around that refusal, hence the proxy. Its certificate is trusted by the view's own context and only for the two served sites; every other host is tunnelled untouched. GTK has no main loop of its own here: `app/src/webview/linux.rs::pump_gtk`, started in `app/src/main.rs`, iterates it from GPUI's loop. Before returning to GPUI, `app/src/webview/linux/pump.rs::glib_poll` checks the sources it prepared and drains ready sources so that GDK releases its Wayland read before WebKit initializes graphics.
 - Windows: WebView2 makes its controller asynchronously. Until it arrives, `app/src/webview/windows.rs::Host` holds the frame and visibility the controller takes on.
 
-**Invariant:** check `app/src/webview.rs::supported` before `Webview::new`. It is false off the main thread (every unit test), on Wayland, and on Windows without the WebView2 runtime. All five call sites guard on it; on macOS a `Native::new` off the main thread panics.
+**Invariant:** check `app/src/webview.rs::supported` before `Webview::new`. It is false off the main thread (every unit test) and on Windows without the WebView2 runtime. All five call sites guard on it; on macOS a `Native::new` off the main thread panics.
 
 ## Placing a webview over GPUI
 
